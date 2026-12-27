@@ -9834,6 +9834,16 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
 
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     dispatch_async(dispatch_get_global_queue(0, 0), ^{
+        __block UIBackgroundTaskIdentifier runBGTask = UIBackgroundTaskInvalid;
+        runBGTask = [[UIApplication sharedApplication]
+            beginBackgroundTaskWithName:@"cyanide.apply-tweaks"
+            expirationHandler:^{
+                printf("[SETTINGS] apply-tweaks background task expired by iOS\n");
+                if (runBGTask != UIBackgroundTaskInvalid) {
+                    [[UIApplication sharedApplication] endBackgroundTask:runBGTask];
+                    runBGTask = UIBackgroundTaskInvalid;
+                }
+            }];
         int previous = settings_try_claim_run_slot();
         if (previous != kSettingsLockFree) {
             // The follow-up flag is only consumed by a run's @finally; a
@@ -9855,12 +9865,20 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
                         g_settings_actions_idle_held = NO;
                     }
                 });
+                if (runBGTask != UIBackgroundTaskInvalid) {
+                    [[UIApplication sharedApplication] endBackgroundTask:runBGTask];
+                    runBGTask = UIBackgroundTaskInvalid;
+                }
                 return;
             }
             settings_queue_rerun_request(pendingOnly, onlyKeys);
             __sync_lock_test_and_set(&g_settings_actions_rerun_requested, 1);
             printf("[SETTINGS] actions already running; queued one follow-up run\n");
             log_user("[RUN] Already running. Queued one follow-up run for the latest package state.\n");
+            if (runBGTask != UIBackgroundTaskInvalid) {
+                [[UIApplication sharedApplication] endBackgroundTask:runBGTask];
+                runBGTask = UIBackgroundTaskInvalid;
+            }
             return;
         }
         // This run owns the slot: only now does its scope become the scope.
@@ -9948,6 +9966,10 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
             BOOL runStageStrip = settings_stagestrip_install_allowed() && settings_enabled_tweak_should_run(d, kSettingsStageStripEnabled, springBoardPendingOnly);
             BOOL runFastLockXLite = settings_fastlockx_lite_install_allowed() && settings_enabled_tweak_should_run(d, kSettingsFastLockXLiteEnabled, springBoardPendingOnly);
             BOOL runGravityLite = settings_enabled_tweak_should_run(d, kSettingsGravityLiteEnabled, springBoardPendingOnly);
+            if (runStageStrip && runGravityLite) {
+                log_user("[COMPAT] Dynamic Stage Lite and Gravity Lite conflict — skipping Gravity Lite.\n");
+                runGravityLite = NO;
+            }
             // Repo sources switched off: skip repo tweaks, and QuickLoader too
             // while its script is one installed from a source.
             BOOL repoSourcesOn = repotweaks_sources_enabled();
@@ -11085,6 +11107,10 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
                 runCompletionMessage = runCompletionMessage.length
                     ? [NSString stringWithFormat:@"%@ — %@", preflightFailure, runCompletionMessage]
                     : preflightFailure;
+            }
+            if (runBGTask != UIBackgroundTaskInvalid) {
+                [[UIApplication sharedApplication] endBackgroundTask:runBGTask];
+                runBGTask = UIBackgroundTaskInvalid;
             }
             dispatch_async(dispatch_get_main_queue(), ^{
                 // A new run that started after the release above keeps the

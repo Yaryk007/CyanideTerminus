@@ -213,6 +213,28 @@ static bool r_selector_is_pure_query(const char *selName)
         // SBApplication flags read for every app by Hide New App Dots.
         "_isNewlyInstalled",
         "_isRecentlyUpdated",
+        // View geometry getters — hottest selectors in Gravity Lite's
+        // per-icon collection loop; none mutate state.
+        "frame",
+        "bounds",
+        "center",
+        "isHidden",
+        "alpha",
+        "layer",
+        "window",
+        "tag",
+        "convertRect:toView:",
+        "convertPoint:toView:",
+        // Animator / behavior queries used in physics setup verification.
+        "isRunning",
+        "behaviors",
+        "items",
+        // Array / dictionary reads hit in bulk icon enumeration.
+        "allObjects",
+        "allKeys",
+        "allValues",
+        "firstObject",
+        "lastObject",
         NULL,
     };
     for (int i = 0; kPureQueries[i]; i++) {
