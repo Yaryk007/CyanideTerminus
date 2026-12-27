@@ -35,7 +35,6 @@ targets:
           - "-Wno-deprecated-declarations"
           - "-Wno-objc-method-access"
           - "-Wno-format"
-    resources:
       - path: Sources/CyanideLib/Resources
         buildPhase: resources
     settings:
