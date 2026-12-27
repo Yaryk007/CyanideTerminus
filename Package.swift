@@ -42,6 +42,7 @@ let package = Package(
                 .linkedFramework("MessageUI"),
                 .linkedFramework("PhotosUI"),
                 .linkedFramework("UniformTypeIdentifiers"),
+                .linkedFramework("FileProvider"),
             ]
         ),
     ]

@@ -57,6 +57,7 @@
 #import "QuickLoader.h"
 #import "RepoTweaks.h"
 #import "sb_materials.h"
+#import "SystemDataCleanup.h"
 #import <CoreMotion/CoreMotion.h>
 #import <os/lock.h>
 
@@ -13833,6 +13834,108 @@ NSData *settings_root_read_file(NSString *path, NSUInteger maxBytes, BOOL *trunc
     return out;
 }
 
+// Find a container under `parent` by its metadata identifier, inside one
+// launchd root session. Used by SystemDataCleanup to locate SpringBoard's data
+// container without scanning every container through a separate session.
+NSString *settings_root_find_container(NSString *parent, NSString *identifier,
+                                       NSTimeInterval maxSeconds, NSString **errorOut)
+{
+    if (!pm_root_path_ok(parent) || !identifier.length) {
+        if (errorOut) *errorOut = @"Invalid container search.";
+        return nil;
+    }
+    __block NSString *found = nil;
+    __block NSString *error = nil;
+    pm_with_launchd_session("system data container lookup", &error, ^(RemoteCallSession *s) {
+        enum { kMetaCap = 16 * 1024, kMaxContainers = 600 };
+        BOOL ok = NO;
+        uint64_t buf = pm_root_call(s, 1000, "malloc", PM_ROOT_DATA_OFF + kMetaCap, 0, 0, &ok);
+        if (!ok || !buf) { error = ok ? @"launchd could not allocate a buffer." : kPMRootTransportError; return; }
+        if (![s remoteWriteString:buf value:parent.fileSystemRepresentation]) {
+            error = kPMRootTransportError;
+            pm_root_call(s, 1000, "free", buf, 0, 0, &ok);
+            return;
+        }
+        uint64_t dir = pm_root_call(s, 1000, "opendir", buf, 0, 0, &ok);
+        if (!ok || !dir) {
+            error = ok ? pm_root_errno_text(s, "opendir") : kPMRootTransportError;
+            pm_root_call(s, 1000, "free", buf, 0, 0, &ok);
+            return;
+        }
+        uint64_t errPtr = pm_root_call(s, 100, "__error", 0, 0, 0, &ok);
+        const int zero = 0;
+        uint64_t deadline = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) + (uint64_t)(MAX(0.1, maxSeconds) * NSEC_PER_SEC);
+        NSString *metaLeaf = @".com.apple.mobile_container_manager.metadata.plist";
+        NSUInteger seen = 0;
+        BOOL failed = (!ok || !errPtr);
+        while (!found && !failed && seen < kMaxContainers) {
+            if (pm_root_should_stop()) { error = @"Stopped: Cyanide left the foreground."; break; }
+            if (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) >= deadline) { error = @"Container lookup timed out."; break; }
+            if (![s remoteWrite:errPtr from:&zero size:sizeof(zero)]) { failed = YES; break; }
+            uint64_t ent = pm_root_call(s, 1000, "readdir", dir, 0, 0, &ok);
+            if (!ok) { failed = YES; break; }
+            if (!ent) {
+                int re = 0;
+                if (![s remoteRead:errPtr to:&re size:sizeof(re)]) failed = YES;
+                else if (re != 0) { failed = YES; error = [NSString stringWithFormat:@"readdir: %s", strerror(re)]; }
+                break;
+            }
+            uint8_t head[PM_DIRENT_NAME_OFF];
+            if (![s remoteRead:ent to:head size:sizeof(head)]) { failed = YES; break; }
+            uint16_t namlen = (uint16_t)(head[PM_DIRENT_NAMLEN_OFF] | (head[PM_DIRENT_NAMLEN_OFF + 1] << 8));
+            if (namlen != 36) continue;   // data container folders are UUIDs
+            char name[64];
+            if (![s remoteRead:ent + PM_DIRENT_NAME_OFF to:name size:namlen]) { failed = YES; break; }
+            name[namlen] = 0;
+            for (uint16_t i = 0; i < namlen; i++) {
+                if (name[i] == '/') { name[0] = 0; break; }
+            }
+            if (!name[0]) continue;
+            seen++;
+            NSString *container = [parent stringByAppendingPathComponent:@(name)];
+            NSString *meta = [container stringByAppendingPathComponent:metaLeaf];
+            if (!pm_root_path_ok(meta)) continue;
+            if (![s remoteWriteString:buf value:meta.fileSystemRepresentation]) { failed = YES; break; }
+            int fd = (int)pm_root_call(s, 1000, "open", buf,
+                                       O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0, &ok);
+            if (!ok) { failed = YES; break; }
+            if (fd < 0) continue;
+            uint64_t statBuf = buf + PM_ROOT_STAT_OFF;
+            int frc = (int)pm_root_call(s, 1000, "fstat", (uint64_t)fd, statBuf, 0, &ok);
+            struct stat fst;
+            BOOL regular = ok && frc == 0 &&
+                [s remoteRead:statBuf to:&fst size:sizeof(fst)] && S_ISREG(fst.st_mode);
+            if (ok && regular && !(fst.st_flags & SF_DATALESS)) {
+                size_t want = (size_t)MIN((off_t)kMetaCap, fst.st_size > 0 ? fst.st_size : 1);
+                uint64_t data = buf + PM_ROOT_DATA_OFF;
+                int64_t n = (int64_t)pm_root_call(s, 1000, "read", (uint64_t)fd, data, want, &ok);
+                if (ok && n > 0 && (size_t)n <= want) {
+                    NSMutableData *plistData = [NSMutableData dataWithLength:(NSUInteger)n];
+                    if (plistData && [s remoteRead:data to:plistData.mutableBytes size:(uint64_t)n]) {
+                        id plist = [NSPropertyListSerialization propertyListWithData:plistData
+                                                                             options:0 format:NULL error:nil];
+                        if ([plist isKindOfClass:NSDictionary.class]) {
+                            id ident = ((NSDictionary *)plist)[@"MCMMetadataIdentifier"];
+                            if ([ident isKindOfClass:NSString.class] &&
+                                [ident caseInsensitiveCompare:identifier] == NSOrderedSame) {
+                                found = container;
+                            }
+                        }
+                    }
+                }
+                if (!ok) failed = YES;
+            }
+            pm_root_call(s, 1000, "close", (uint64_t)fd, 0, 0, &ok);
+        }
+        if (!found && !error && seen >= kMaxContainers) error = @"Too many containers to scan.";
+        pm_root_call(s, 1000, "closedir", dir, 0, 0, &ok);
+        pm_root_call(s, 1000, "free", buf, 0, 0, &ok);
+        if (failed && !error) error = kPMRootTransportError;
+    });
+    if (!found && errorOut) *errorOut = error ?: @"Container not found.";
+    return found;
+}
+
 // removexattr(path, name) run by launchd, i.e. as root: for attributes on
 // files mobile doesn't own (e.g. installd's marks on app bundles). Never
 // follows a symlink. A missing attribute counts as removed.
@@ -13870,6 +13973,270 @@ BOOL settings_root_remove_xattr(NSString *path, const char *name, NSString **err
         pm_root_call(s, 1000, "free", buf, 0, 0, &ok);
     });
     if (!removed && errorOut) *errorOut = error ?: @"The attribute could not be removed.";
+    return removed;
+}
+
+// ---- System Data cleanup: bounded root deletion through launchd ----
+// Only called with paths already allowlisted by the caller (SystemDataCleanup).
+// Everything happens over the existing launchd root session: lstat/unlink/
+// rmdir/opendir/readdir, so no path mobile cannot write is touched otherwise.
+
+typedef struct {
+    RemoteCallSession *session;
+    uint64_t buf;
+    NSUInteger removedFiles;
+    NSUInteger removedDirs;
+    unsigned long long removedBytes;
+    NSUInteger failures;
+    NSUInteger visited;
+    NSUInteger maxEntries;
+    uint64_t deadlineNs;
+    BOOL stopped;
+} PMRootDelCtx;
+
+enum {
+    kPMRootDelMaxDepth = 16,
+    kPMRootDelBufExtra = 64 * 1024,   // small metadata reads only
+};
+
+static BOOL pm_rootdel_should_stop(PMRootDelCtx *ctx)
+{
+    if (ctx->stopped) return YES;
+    if (ctx->visited >= ctx->maxEntries) { ctx->stopped = YES; return YES; }
+    if (pm_root_should_stop()) { ctx->stopped = YES; return YES; }
+    if (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) >= ctx->deadlineNs) { ctx->stopped = YES; return YES; }
+    return NO;
+}
+
+static int pm_rootdel_errno(RemoteCallSession *s)
+{
+    BOOL ok = NO;
+    uint64_t errPtr = pm_root_call(s, 100, "__error", 0, 0, 0, &ok);
+    int err = 0;
+    if (ok && errPtr) (void)[s remoteRead:errPtr to:&err size:sizeof(err)];
+    return err;
+}
+
+// 1 found, 0 missing, -1 failed/transport.
+static int pm_rootdel_lstat(PMRootDelCtx *ctx, NSString *path, struct stat *out)
+{
+    if (!pm_root_path_ok(path)) return -1;
+    struct stat lst, st;
+    BOOL haveSt = NO;
+    int r = pm_root_stat(ctx->session, ctx->buf, path, &lst, &st, &haveSt, NULL);
+    if (r < 0) { ctx->stopped = YES; return -1; }
+    if (r == 0) {
+        int e = pm_rootdel_errno(ctx->session);
+        if (!ctx->session || !remote_call_last_call_ok()) { ctx->stopped = YES; return -1; }
+        return e == ENOENT ? 0 : -1;
+    }
+    if (out) *out = lst;
+    return 1;
+}
+
+static NSArray<NSString *> *pm_rootdel_list_dir(PMRootDelCtx *ctx, NSString *path, struct stat *outStat)
+{
+    struct stat lst;
+    int r = pm_rootdel_lstat(ctx, path, &lst);
+    if (r != 1) return nil;
+    if (!S_ISDIR(lst.st_mode) || S_ISLNK(lst.st_mode)) return nil;
+    if (outStat) *outStat = lst;
+    if (![ctx->session remoteWriteString:ctx->buf value:path.fileSystemRepresentation]) {
+        ctx->stopped = YES;
+        return nil;
+    }
+    BOOL ok = NO;
+    uint64_t dir = pm_root_call(ctx->session, 1000, "opendir", ctx->buf, 0, 0, &ok);
+    if (!ok) { ctx->stopped = YES; return nil; }
+    if (!dir) { ctx->failures++; return nil; }
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    uint64_t errPtr = pm_root_call(ctx->session, 100, "__error", 0, 0, 0, &ok);
+    BOOL failed = (!ok || !errPtr);
+    const int zeroErrno = 0;
+    while (!failed) {
+        if (pm_rootdel_should_stop(ctx)) break;
+        if (![ctx->session remoteWrite:errPtr from:&zeroErrno size:sizeof(zeroErrno)]) { failed = YES; break; }
+        uint64_t ent = pm_root_call(ctx->session, 1000, "readdir", dir, 0, 0, &ok);
+        if (!ok) { failed = YES; break; }
+        if (!ent) {
+            int e = 0;
+            if (![ctx->session remoteRead:errPtr to:&e size:sizeof(e)]) failed = YES;
+            else if (e != 0) ctx->failures++;
+            break;
+        }
+        uint8_t head[PM_DIRENT_NAME_OFF];
+        if (![ctx->session remoteRead:ent to:head size:sizeof(head)]) { failed = YES; break; }
+        uint16_t namlen = (uint16_t)(head[PM_DIRENT_NAMLEN_OFF] | (head[PM_DIRENT_NAMLEN_OFF + 1] << 8));
+        if (namlen == 0 || namlen > 255) continue;
+        char name[256];
+        if (![ctx->session remoteRead:ent + PM_DIRENT_NAME_OFF to:name size:namlen]) { failed = YES; break; }
+        name[namlen] = 0;
+        if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+        NSString *n = [[NSString alloc] initWithBytes:name length:namlen encoding:NSUTF8StringEncoding];
+        if (!n || [n containsString:@"/"]) continue;
+        if (names.count >= 1024) { ctx->failures++; ctx->stopped = YES; break; }
+        [names addObject:n];
+    }
+    pm_root_call(ctx->session, 1000, "closedir", dir, 0, 0, &ok);
+    if (failed) ctx->stopped = YES;
+    return names;
+}
+
+static BOOL pm_rootdel_remove_entry(PMRootDelCtx *ctx, NSString *path, BOOL isDir)
+{
+    if (ctx->stopped || !pm_root_path_ok(path)) return NO;
+    if (![ctx->session remoteWriteString:ctx->buf value:path.fileSystemRepresentation]) {
+        ctx->stopped = YES;
+        return NO;
+    }
+    BOOL ok = NO;
+    int rc = (int)pm_root_call(ctx->session, 1000, isDir ? "rmdir" : "unlink", ctx->buf, 0, 0, &ok);
+    if (!ok) { ctx->stopped = YES; return NO; }
+    if (rc != 0) {
+        int e = pm_rootdel_errno(ctx->session);
+        if (!remote_call_last_call_ok()) { ctx->stopped = YES; return NO; }
+        if (e != ENOENT) ctx->failures++;
+        return NO;
+    }
+    return YES;
+}
+
+static void pm_rootdel_delete_tree(PMRootDelCtx *ctx, NSString *path, NSString *rootPrefix, NSUInteger depth)
+{
+    if (pm_rootdel_should_stop(ctx)) return;
+    ctx->visited++;
+    if (!pm_root_path_ok(path) ||
+        ![path hasPrefix:[rootPrefix stringByAppendingString:@"/"]]) {
+        ctx->failures++;
+        return;
+    }
+    struct stat st;
+    int r = pm_rootdel_lstat(ctx, path, &st);
+    if (r == 0) return;             // already gone
+    if (r < 0) { ctx->failures++; return; }
+    if (S_ISDIR(st.st_mode)) {
+        if (depth >= kPMRootDelMaxDepth) { ctx->failures++; return; }
+        NSArray<NSString *> *names = pm_rootdel_list_dir(ctx, path, NULL);
+        if (!names) {
+            if (ctx->stopped) return;
+            // Empty or unreadable; rmdir below succeeds only when empty.
+            names = @[];
+        }
+        for (NSString *name in names) {
+            if (pm_rootdel_should_stop(ctx)) return;
+            if (!name.length || [name containsString:@"/"]) continue;
+            NSString *child = [path stringByAppendingPathComponent:name];
+            pm_rootdel_delete_tree(ctx, child, rootPrefix, depth + 1);
+        }
+        if (ctx->stopped) return;
+        if (pm_rootdel_remove_entry(ctx, path, YES)) ctx->removedDirs++;
+    } else {
+        // Regular file, symlink, socket, FIFO or device: unlink never follows
+        // a symlink and never opens the target, so it cannot block.
+        if (pm_rootdel_remove_entry(ctx, path, NO)) {
+            ctx->removedFiles++;
+            if (S_ISREG(st.st_mode) && st.st_size > 0)
+                ctx->removedBytes += (unsigned long long)st.st_size;
+        }
+    }
+}
+
+static BOOL pm_rootdel_strictly_inside(NSString *path, NSString *requiredRoot,
+                                       NSString **canonicalPathOut, NSString **canonicalRootOut)
+{
+    if (![path isKindOfClass:NSString.class] || ![requiredRoot isKindOfClass:NSString.class]) return NO;
+    NSString *p = path.stringByStandardizingPath;
+    NSString *r = requiredRoot.stringByStandardizingPath;
+    if (!p.length || !r.length || !pm_root_path_ok(p) || !pm_root_path_ok(r)) return NO;
+    if ([r isEqualToString:@"/"]) return NO;
+    NSString *prefix = [r stringByAppendingString:@"/"];
+    if (![p hasPrefix:prefix] || p.length <= prefix.length) return NO;
+    if (canonicalPathOut) *canonicalPathOut = p;
+    if (canonicalRootOut) *canonicalRootOut = r;
+    return YES;
+}
+
+BOOL settings_root_delete_tree(NSString *path, NSString *requiredRoot,
+                               NSUInteger maxEntries, NSUInteger *removedOut,
+                               NSString **errorOut)
+{
+    if (removedOut) *removedOut = 0;
+    NSString *p = nil, *root = nil;
+    if (!pm_rootdel_strictly_inside(path, requiredRoot, &p, &root)) {
+        if (errorOut) *errorOut = @"Path is outside the allowlisted folder.";
+        return NO;
+    }
+    if (maxEntries < 1) maxEntries = 1;
+    __block NSUInteger removed = 0;
+    __block NSString *error = nil;
+    __block BOOL clean = NO;
+    pm_with_launchd_session("system data cleanup", &error, ^(RemoteCallSession *s) {
+        BOOL ok = NO;
+        uint64_t buf = pm_root_call(s, 1000, "malloc", PM_ROOT_DATA_OFF + kPMRootDelBufExtra, 0, 0, &ok);
+        if (!ok || !buf) {
+            error = ok ? @"launchd could not allocate a buffer." : kPMRootTransportError;
+            return;
+        }
+        PMRootDelCtx ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.session = s;
+        ctx.buf = buf;
+        ctx.maxEntries = maxEntries;
+        ctx.deadlineNs = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) + 15ull * NSEC_PER_SEC;
+        pm_rootdel_delete_tree(&ctx, p, root, 0);
+        removed = ctx.removedFiles + ctx.removedDirs;
+        clean = (ctx.failures == 0 && !ctx.stopped);
+        if (!clean) {
+            error = ctx.stopped
+                ? @"Cleanup stopped early (time, entry limit, or Cyanide left the foreground)."
+                : [NSString stringWithFormat:@"%lu item(s) could not be removed.", (unsigned long)ctx.failures];
+        }
+        pm_root_call(s, 1000, "free", buf, 0, 0, &ok);
+    });
+    if (removedOut) *removedOut = removed;
+    if (!clean && errorOut) *errorOut = error ?: @"The path could not be removed.";
+    return clean;
+}
+
+BOOL settings_root_delete_file(NSString *path, NSString *requiredRoot, NSString **errorOut)
+{
+    NSString *p = nil, *root = nil;
+    if (!pm_rootdel_strictly_inside(path, requiredRoot, &p, &root)) {
+        if (errorOut) *errorOut = @"Path is outside the allowlisted folder.";
+        return NO;
+    }
+    __block BOOL removed = NO;
+    __block NSString *error = nil;
+    pm_with_launchd_session("system data file cleanup", &error, ^(RemoteCallSession *s) {
+        BOOL ok = NO;
+        uint64_t buf = pm_root_call(s, 1000, "malloc", PM_ROOT_DATA_OFF, 0, 0, &ok);
+        if (!ok || !buf) {
+            error = ok ? @"launchd could not allocate a buffer." : kPMRootTransportError;
+            return;
+        }
+        PMRootDelCtx ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.session = s;
+        ctx.buf = buf;
+        ctx.maxEntries = 1;
+        ctx.deadlineNs = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) + 5ull * NSEC_PER_SEC;
+        struct stat st;
+        int r = pm_rootdel_lstat(&ctx, p, &st);
+        if (r == 0) {
+            removed = YES;              // already gone
+        } else if (r < 0) {
+            error = kPMRootTransportError;
+        } else if (S_ISDIR(st.st_mode)) {
+            error = @"Refusing to unlink a directory as a file.";
+        } else if (pm_rootdel_remove_entry(&ctx, p, NO)) {
+            removed = YES;
+        } else {
+            error = [NSString stringWithFormat:@"unlink: %s",
+                     ctx.stopped ? "call did not complete" : "failed"];
+        }
+        pm_root_call(s, 1000, "free", buf, 0, 0, &ok);
+    });
+    if (!removed && errorOut) *errorOut = error ?: @"The file could not be removed.";
     return removed;
 }
 
@@ -20422,6 +20789,7 @@ void cyanide_present_contact(UIViewController *host)
                     [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
                     [alert addAction:[UIAlertAction actionWithTitle:@"Reset Everything" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
                         settings_request_all_live_loops_stop("Factory Reset");
+                        system_data_cleanup_begin_factory_reset();
                         NSString *domain = [[NSBundle mainBundle] bundleIdentifier];
                         [[NSUserDefaults standardUserDefaults] removePersistentDomainForName:domain];
                         [[NSUserDefaults standardUserDefaults] synchronize];
@@ -20435,8 +20803,24 @@ void cyanide_present_contact(UIViewController *host)
                                 [fm removeItemAtPath:[dir stringByAppendingPathComponent:item] error:nil];
                             }
                         }
-                        printf("[SETTINGS] Factory reset complete — exiting\n");
-                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        // Clear Cyanide's leftovers from iOS System Data too:
+                        // SpringBoard material recipes, crash logs, temp files,
+                        // stale bridge socket. Run off-main so SpringBoard /
+                        // launchd callbacks can still use the main queue, then
+                        // exit after cleanup (with a hard timeout so a wedged
+                        // sandbox route cannot keep the app alive).
+                        self.view.userInteractionEnabled = NO;
+                        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                            system_data_cleanup_run(SystemDataCleanupModeFactoryReset);
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                printf("[SETTINGS] Factory reset complete — exiting\n");
+                                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                    exit(0);
+                                });
+                            });
+                        });
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                            printf("[SETTINGS] Factory reset cleanup timed out — exiting\n");
                             exit(0);
                         });
                     }]];
