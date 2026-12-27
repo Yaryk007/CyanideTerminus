@@ -16007,6 +16007,7 @@ UIViewController *settings_make_daemons_viewer(void)
         @{ @"title": @"Daemon Manager",    @"icon": @"gearshape.2.fill", @"color": [UIColor systemTealColor], @"section": @(-1), @"custom": @"daemons" },
         @{ @"title": @"System Info",       @"icon": @"info.circle.fill", @"color": [UIColor systemGreenColor], @"section": @(-1), @"custom": @"sysinfo" },
         @{ @"title": @"Cache Cleaner",     @"icon": @"trash.fill", @"color": [UIColor systemCyanColor], @"section": @(-1), @"custom": @"cleaner" },
+        @{ @"title": @"Factory Reset",     @"icon": @"arrow.counterclockwise.circle.fill", @"color": [UIColor systemRedColor], @"section": @(-1), @"custom": @"factoryreset" },
     ];
 }
 
@@ -20411,6 +20412,39 @@ void cyanide_present_contact(UIViewController *host)
                 }
                 if ([bundle[@"custom"] isEqualToString:@"sysinfo"]) {
                     [self.navigationController pushViewController:settings_make_system_info_viewer() animated:YES];
+                    return;
+                }
+                if ([bundle[@"custom"] isEqualToString:@"factoryreset"]) {
+                    UIAlertController *alert = [UIAlertController
+                        alertControllerWithTitle:@"Factory Reset"
+                        message:@"This will erase ALL Cyanide settings, disable every tweak, and return the app to its fresh-install state. The app itself stays installed. This cannot be undone."
+                        preferredStyle:UIAlertControllerStyleAlert];
+                    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+                    [alert addAction:[UIAlertAction actionWithTitle:@"Reset Everything" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+                        settings_request_all_live_loops_stop("Factory Reset");
+                        NSString *domain = [[NSBundle mainBundle] bundleIdentifier];
+                        [[NSUserDefaults standardUserDefaults] removePersistentDomainForName:domain];
+                        [[NSUserDefaults standardUserDefaults] synchronize];
+                        NSString *libDir = NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES).firstObject;
+                        NSString *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+                        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+                        NSString *tmp = NSTemporaryDirectory();
+                        NSFileManager *fm = [NSFileManager defaultManager];
+                        for (NSString *dir in @[caches, tmp, docs]) {
+                            for (NSString *item in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+                                [fm removeItemAtPath:[dir stringByAppendingPathComponent:item] error:nil];
+                            }
+                        }
+                        NSString *prefs = [libDir stringByAppendingPathComponent:@"Preferences"];
+                        for (NSString *item in [fm contentsOfDirectoryAtPath:prefs error:nil]) {
+                            [fm removeItemAtPath:[prefs stringByAppendingPathComponent:item] error:nil];
+                        }
+                        printf("[SETTINGS] Factory reset complete — exiting\n");
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                            exit(0);
+                        });
+                    }]];
+                    [self presentViewController:alert animated:YES completion:nil];
                     return;
                 }
                 if ([bundle[@"custom"] isEqualToString:@"cleaner"]) {
