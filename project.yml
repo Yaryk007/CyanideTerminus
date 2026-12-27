@@ -53,7 +53,21 @@ targets:
           - "-lz"
         ARCHS: arm64e
         VALID_ARCHS: arm64e
-    dependencies: []
+    dependencies:
+      - sdk: UIKit.framework
+      - sdk: CoreFoundation.framework
+      - sdk: CoreGraphics.framework
+      - sdk: CoreLocation.framework
+      - sdk: CoreMotion.framework
+      - sdk: AVFoundation.framework
+      - sdk: WebKit.framework
+      - sdk: JavaScriptCore.framework
+      - sdk: Security.framework
+      - sdk: IOSurface.framework
+      - sdk: ImageIO.framework
+      - sdk: MessageUI.framework
+      - sdk: PhotosUI.framework
+      - sdk: UniformTypeIdentifiers.framework
     preBuildScripts: []
     scheme:
       testTargets: []
