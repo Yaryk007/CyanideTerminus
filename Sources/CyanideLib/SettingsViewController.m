@@ -20430,14 +20430,10 @@ void cyanide_present_contact(UIViewController *host)
                         NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
                         NSString *tmp = NSTemporaryDirectory();
                         NSFileManager *fm = [NSFileManager defaultManager];
-                        for (NSString *dir in @[caches, tmp, docs]) {
+                        for (NSString *dir in @[caches, tmp, docs, libDir]) {
                             for (NSString *item in [fm contentsOfDirectoryAtPath:dir error:nil]) {
                                 [fm removeItemAtPath:[dir stringByAppendingPathComponent:item] error:nil];
                             }
-                        }
-                        NSString *prefs = [libDir stringByAppendingPathComponent:@"Preferences"];
-                        for (NSString *item in [fm contentsOfDirectoryAtPath:prefs error:nil]) {
-                            [fm removeItemAtPath:[prefs stringByAppendingPathComponent:item] error:nil];
                         }
                         printf("[SETTINGS] Factory reset complete — exiting\n");
                         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
