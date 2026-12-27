@@ -25,7 +25,7 @@
 // alloc _UISceneLayerHostContainerView, log outcome) runs. Flip back on once
 // the underlying scene-compositing mechanism is proven on iOS 26.
 // ---------------------------------------------------------------------------
-static const bool kStripShowSidebar = false;
+static const bool kStripShowSidebar = true;
 
 // ---------------------------------------------------------------------------
 // Layout constants. Tuned for a 6.1" iPhone; the strip auto-clamps to the
@@ -56,8 +56,8 @@ static const int      kStripPickerInitialMaxBids = 16;
 static const uint64_t kStripPickerEnumHardBudgetMS = 8000;
 static const uint64_t kStripPickerLibraryBuildDelayMS = 4000;
 static const uint64_t kStripPickerLibraryTileIntervalMS = 1200;
-static const useconds_t kStripSettleUS   = 1000;
-static const uint32_t kStripApplySettleUS = 1000;
+static const useconds_t kStripSettleUS   = 5000;
+static const uint32_t kStripApplySettleUS = 5000;
 static const double   kStripStageW       = 220.0;
 static const double   kStripStageH       = 380.0;
 static const double   kStripStackGap     = 10.0;
@@ -5773,7 +5773,7 @@ void stagestrip_start_control_loop(void)
 
     gStripControlLoopStop = 0;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        uint32_t oldSettle = r_settle_us(0);
+        uint32_t oldSettle = r_settle_us(5000);
         // Per-slot gesture state. `activeCorner` tracks which of the 4 resize
         // corners is currently driving the resize (-1 = none).
         bool moveActive[kStripMaxFloatSlots] = {false};

@@ -2742,7 +2742,7 @@ static void axn_expand_coalesced_groups(uint64_t listModel)
     }
     if (!gAxonModelCanGetSections) return;
 
-    uint32_t oldSettle = r_settle_us(1000);
+    uint32_t oldSettle = r_settle_us(5000);
 
     AXN_TAG("listModel=0x%llx notificationSections", (unsigned long long)listModel);
     uint64_t sections = r_msg2_main(listModel, "notificationSections", 0, 0, 0, 0);
@@ -2834,7 +2834,7 @@ static void axn_apply_filter(uint64_t clvc, uint64_t tick)
     if (!r_is_objc_ptr(clvc)) return;
     if (!gAxonClvcCanRemove) return;
 
-    uint32_t axonOldSettle = r_settle_us(1000);
+    uint32_t axonOldSettle = r_settle_us(5000);
 
     // Re-poll segmented control RIGHT NOW: if the user tapped during this
     // tick (after the start-of-tick poll), this catches it and lets the
@@ -3075,7 +3075,7 @@ bool axonlite_stop_in_session(void)
     // window hidden). At the default 50ms settle, each release call costs
     // ~55ms and each main-thread bounce ~750ms, so total stop time exceeded
     // 5s. Drop the settle to 1ms for the cleanup pass.
-    uint32_t oldSettleUS = r_settle_us(1000);
+    uint32_t oldSettleUS = r_settle_us(5000);
 
     uint64_t clvc = r_is_objc_ptr(gAxonCLVC) ? gAxonCLVC : 0;
     if (!r_is_objc_ptr(clvc) && r_is_objc_ptr(gAxonCombined)) {

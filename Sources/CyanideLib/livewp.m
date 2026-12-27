@@ -98,7 +98,7 @@ NSString *livewp_absolute_path(void) {
 
 bool livewp_apply_in_session(void)
 {
-    uint32_t oldSettleUS = r_settle_us(0);
+    uint32_t oldSettleUS = r_settle_us(5000);
     uint64_t startUs = livewp_now_us();
     LIVEWP_DEBUG_LOG("[LIVEWP][DEBUG][apply] start configured=%d paused=%d\n",
                      g_livewp_configured ? 1 : 0, g_livewp_paused ? 1 : 0);
@@ -165,7 +165,7 @@ out:
 
 bool livewp_stop_in_session(void)
 {
-    uint32_t oldSettleUS = r_settle_us(0);
+    uint32_t oldSettleUS = r_settle_us(5000);
     uint64_t startUs = livewp_now_us();
     LIVEWP_DEBUG_LOG("[LIVEWP][DEBUG][stop] start configured=%d player=0x%llx homeLayer=0x%llx lockLayer=0x%llx\n",
                      g_livewp_configured ? 1 : 0, g_livewp_player,
@@ -197,7 +197,7 @@ bool livewp_stop_in_session(void)
 
 bool livewp_repair_in_session(void)
 {
-    uint32_t oldSettleUS = r_settle_us(0);
+    uint32_t oldSettleUS = r_settle_us(5000);
     uint64_t startUs = livewp_now_us();
     LIVEWP_DEBUG_LOG("[LIVEWP][DEBUG][repair] start configured=%d paused=%d\n",
                      g_livewp_configured ? 1 : 0, g_livewp_paused ? 1 : 0);
@@ -222,7 +222,7 @@ bool livewp_repair_in_session(void)
 
 bool livewp_pause_in_session(void)
 {
-    uint32_t oldSettleUS = r_settle_us(0);
+    uint32_t oldSettleUS = r_settle_us(5000);
     uint64_t startUs = livewp_now_us();
     LIVEWP_DEBUG_LOG("[LIVEWP][DEBUG][pause] start configured=%d paused=%d\n",
                      g_livewp_configured ? 1 : 0, g_livewp_paused ? 1 : 0);
@@ -252,7 +252,7 @@ bool livewp_pause_in_session(void)
 
 bool livewp_resume_in_session(void)
 {
-    uint32_t oldSettleUS = r_settle_us(0);
+    uint32_t oldSettleUS = r_settle_us(5000);
     uint64_t startUs = livewp_now_us();
     LIVEWP_DEBUG_LOG("[LIVEWP][DEBUG][resume] start configured=%d paused=%d\n",
                      g_livewp_configured ? 1 : 0, g_livewp_paused ? 1 : 0);
@@ -284,7 +284,7 @@ bool livewp_resume_in_session(void)
 // 所有 AVFoundation 对象都在 SpringBoard 进程里通过 RemoteCall 创建
 bool livewp_swap_video_in_session(NSString *videoPath)
 {
-    uint32_t oldSettleUS = r_settle_us(0);
+    uint32_t oldSettleUS = r_settle_us(5000);
     uint64_t startUs = livewp_now_us();
     bool ok = false;
     LIVEWP_DEBUG_LOG("[LIVEWP][DEBUG][swap] start configured=%d player=0x%llx path=%s\n",

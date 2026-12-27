@@ -2139,7 +2139,7 @@ bool sbcustomizer_apply_in_session(int dockIcons, int hsCols, int hsRows, bool h
     // (The fixed 50 ms sleeps that used to sit between the property gets/sets
     // in patch_dock / patch_homescreen_grid were the same delay hard-coded;
     // those calls are synchronous too, so they are gone.)
-    uint32_t oldSettleUS = r_settle_us(0);
+    uint32_t oldSettleUS = r_settle_us(5000);
     dockIcons = clamp(dockIcons, 4, 7);
     hsCols    = clamp(hsCols,    3, 7);
     hsRows    = clamp(hsRows,    4, 8);

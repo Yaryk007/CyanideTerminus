@@ -9554,7 +9554,7 @@ void settings_register_defaults(void)
         // which can otherwise end in an aperture panic on a device that never
         // lands the PCB.
         kSettingsA18BoundedSearch:   @YES,
-        kSettingsRemoteSettleMode:   @2,
+        kSettingsRemoteSettleMode:   @0,
         kSettingsRunPatchSandboxExt: @NO,
         kSettingsKeepAlive:          @YES,
 

@@ -1371,7 +1371,7 @@ bool nicebarlite_apply_in_session(NiceBarLiteConfig config)
 {
     uint64_t applyStartUs = nbl_now_us();
     gNBLApplyTick++;
-    uint32_t oldSettleUS = r_settle_us(0);
+    uint32_t oldSettleUS = r_settle_us(5000);
     uint32_t updateMask = config.updateMask;
     BOOL updateAll = (updateMask == 0);
     BOOL trace = nbl_should_trace_apply();

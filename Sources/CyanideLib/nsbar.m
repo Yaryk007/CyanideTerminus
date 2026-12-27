@@ -739,7 +739,7 @@ static bool nsbar_install_overlay(NSString *text, NSBarPosition position)
 
 bool nsbar_apply_in_session(NSBarPosition position)
 {
-    uint32_t oldSettleUS = r_settle_us(0);
+    uint32_t oldSettleUS = r_settle_us(5000);
     double start = nsbar_now_seconds();
     gNSBarApplyTick++;
     double textStart = nsbar_now_seconds();
@@ -763,7 +763,7 @@ bool nsbar_apply_in_session(NSBarPosition position)
 
 bool nsbar_stop_in_session(void)
 {
-    uint32_t oldSettleUS = r_settle_us(0);
+    uint32_t oldSettleUS = r_settle_us(5000);
     double start = nsbar_now_seconds();
     NSBAR_DEBUG_LOG("[NSBAR][DEBUG][stop] start window=0x%llx label=0x%llx settleUS=%u->0\n",
                     gNSBarOverlayWindow, gNSBarOverlayLabel, oldSettleUS);

@@ -746,7 +746,7 @@ static bool gl_list_has_icon_views(uint64_t listView, uint64_t iconViewCls)
 {
     if (!r_is_objc_ptr(listView) || !r_is_objc_ptr(iconViewCls)) return false;
     uint64_t sample[4] = {0};
-    uint32_t oldSettle = r_settle_us(0);
+    uint32_t oldSettle = r_settle_us(5000);
     int count = gl_icon_views_from_list(listView, iconViewCls, sample, 4);
     r_settle_us(oldSettle);
     return count > 0;
@@ -980,7 +980,7 @@ static bool gl_build_group_ios26_per_icon(uint64_t groups,
     GL_CGRect overlayBounds = {0.0, 0.0, overlayFrame.w, overlayFrame.h};
     int added = 0;
 
-    uint32_t oldSettle = r_settle_us(0);
+    uint32_t oldSettle = r_settle_us(5000);
     for (int i = 0; i < iconCount; i++) {
         uint64_t icon = iconViews[i];
         if (!r_is_objc_ptr(icon) || gl_view_is_hidden(icon)) continue;
@@ -1129,7 +1129,7 @@ static bool gl_build_group(uint64_t groups,
 
     enum { ICON_CAP = 256 };
     uint64_t itemViews[ICON_CAP] = {0};
-    uint32_t oldCollectSettle = r_settle_us(0);
+    uint32_t oldCollectSettle = r_settle_us(5000);
     int iconCount = gl_icon_views_from_list(listView, iconViewCls, itemViews, ICON_CAP);
     r_settle_us(oldCollectSettle);
     if (iconCount <= 0) return false;
@@ -1159,7 +1159,7 @@ static bool gl_build_group(uint64_t groups,
     }
 
     int added = 0;
-    uint32_t oldSettle = r_settle_us(0);
+    uint32_t oldSettle = r_settle_us(5000);
     GL_CGRect overlayBounds = {0.0, 0.0, overlayFrame.w, overlayFrame.h};
     int largeItemCount = 0;
     if (!isDock) {
@@ -1640,7 +1640,7 @@ bool gravitylite_update_gravity_angle_in_session(double angle, double magnitude)
 {
     int count = __atomic_load_n(&s_gravity_ptr_count, __ATOMIC_SEQ_CST);
     if (count <= 0) return false;
-    uint32_t oldSettle = r_settle_us(0);
+    uint32_t oldSettle = r_settle_us(5000);
     for (int i = 0; i < count; i++) {
         uint64_t gb = s_gravity_ptrs[i];
         if (!r_is_objc_ptr(gb)) continue;
