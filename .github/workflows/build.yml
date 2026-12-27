@@ -1,0 +1,68 @@
+name: Build IPA
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode_16.2.app || sudo xcode-select -s /Applications/Xcode_16.1.app || sudo xcode-select -s /Applications/Xcode.app
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build
+        run: |
+          xcodebuild \
+            -project CyanideTerminus.xcodeproj \
+            -scheme CyanideTerminus \
+            -sdk iphoneos \
+            -configuration Release \
+            -arch arm64e \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_IDENTITY="" \
+            ARCHS=arm64e \
+            VALID_ARCHS=arm64e \
+            ONLY_ACTIVE_ARCH=NO \
+            build
+
+      - name: Package IPA
+        run: |
+          APP=$(find build -name "*.app" -type d | head -1)
+          if [ -z "$APP" ]; then echo "No .app found"; exit 1; fi
+          echo "App: $APP"
+          mkdir -p Payload
+          cp -r "$APP" Payload/
+          # Strip ad-hoc signature so sideload tool re-signs
+          codesign --remove-signature "Payload/$(basename "$APP")/$(basename "$APP" .app)" 2>/dev/null || true
+          zip -qr CyanideTerminus.ipa Payload/
+          echo "IPA size: $(du -h CyanideTerminus.ipa | cut -f1)"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: CyanideTerminus
+          path: CyanideTerminus.ipa
+
+      - name: Upload to Release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Build ${{ github.run_number }}
+          files: CyanideTerminus.ipa
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

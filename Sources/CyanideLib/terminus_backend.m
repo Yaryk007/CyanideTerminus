@@ -1,0 +1,419 @@
+//
+//  terminus_backend.m
+//  Cyanide
+//
+//  Thin compatibility layer over the vendored Terminus primitive.
+//
+
+#import "terminus_backend.h"
+
+#import <Foundation/Foundation.h>
+#import <stdatomic.h>
+#import <string.h>
+#import <sys/sysctl.h>
+#import <sys/time.h>
+
+// Use explicit relative include paths: Cyanide already has a different krw.h
+// in this directory, and quoted includes search the including file's
+// directory first.
+#import "krw.h"
+#import "target_profile.h"
+#import "LogTextView.h"
+
+static _Atomic bool gTerminusBackendActive = false;
+static bool gTerminusBulkSession = false;
+static char gTerminusProfileName[64];
+
+static NSString *TerminusSysctl(NSString *name)
+{
+    const char *cname = name.UTF8String;
+    size_t size = 0;
+    if (!cname || sysctlbyname(cname, NULL, &size, NULL, 0) != 0 ||
+        size < 2) {
+        return @"";
+    }
+    NSMutableData *data = [NSMutableData dataWithLength:size];
+    if (sysctlbyname(cname, data.mutableBytes, &size, NULL, 0) != 0) {
+        return @"";
+    }
+    return [NSString stringWithUTF8String:data.bytes] ?: @"";
+}
+
+static NSString *TerminusBootID(void)
+{
+    struct timeval boot = {0};
+    size_t size = sizeof(boot);
+    if (sysctlbyname("kern.boottime", &boot, &size, NULL, 0) != 0 ||
+        boot.tv_sec <= 0) {
+        return @"unknown";
+    }
+    return [NSString stringWithFormat:@"bt-%lld-%06d",
+        (long long)boot.tv_sec, (int)boot.tv_usec];
+}
+
+static NSString *TerminusBulkMarkerPath(void)
+{
+    return [NSHomeDirectory() stringByAppendingPathComponent:
+        @"Documents/bulk_session.open"];
+}
+
+// The demo's bulk-session lease, adapted for Cyanide. A bulk host_statistics64
+// session left open by a killed run corrupts the next krw_init (observed:
+// kernel panic during exact-scratch setup). Refuse to initialize in the same
+// boot; after a reboot the marker is stale and can be cleared.
+static bool TerminusBulkSessionAdmit(NSString **error)
+{
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSString *path = TerminusBulkMarkerPath();
+    if (![files fileExistsAtPath:path]) return true;
+
+    // The previous process is dead (app was killed/relaunched). The ANE
+    // session it held is gone. Clear the stale marker and proceed.
+    NSError *removeError = nil;
+    if (![files removeItemAtPath:path error:&removeError]) {
+        if (error) *error = [NSString stringWithFormat:
+            @"could not clear stale Terminus bulk-session marker: %@",
+            removeError.localizedDescription ?: @"unknown error"];
+        return false;
+    }
+    printf("[TERMINUS] cleared stale bulk-session marker from previous run\n");
+    return true;
+}
+
+static bool TerminusBulkSessionBegin(NSString **error)
+{
+    if (gTerminusBulkSession) return true;
+    NSString *path = TerminusBulkMarkerPath();
+    NSError *writeError = nil;
+    if (![TerminusBootID() writeToFile:path atomically:YES
+                              encoding:NSUTF8StringEncoding
+                                 error:&writeError]) {
+        if (error) *error = [NSString stringWithFormat:
+            @"could not write Terminus bulk-session marker: %@",
+            writeError.localizedDescription ?: @"unknown error"];
+        return false;
+    }
+    int status = krw_kread_bulk_session_begin();
+    if (status != KRWStatusOK) {
+        if (error) *error = [NSString stringWithFormat:
+            @"bulk read session begin failed: %s",
+            krw_last_error().UTF8String ?: "unknown error"];
+        // Keep the marker: a partially opened session still needs a reboot.
+        return false;
+    }
+    gTerminusBulkSession = true;
+    return true;
+}
+
+static bool TerminusBulkSessionEnd(NSString **error)
+{
+    if (!gTerminusBulkSession) return true;
+    int status = krw_kread_bulk_session_end();
+    gTerminusBulkSession = false;
+    if (status != KRWStatusOK) {
+        if (error) *error = [NSString stringWithFormat:
+            @"bulk read session end failed: %s",
+            krw_last_error().UTF8String ?: "unknown error"];
+        return false;
+    }
+    NSError *removeError = nil;
+    if (![NSFileManager.defaultManager removeItemAtPath:
+            TerminusBulkMarkerPath() error:&removeError]) {
+        if (error) *error = [NSString stringWithFormat:
+            @"bulk session closed but marker removal failed: %@",
+            removeError.localizedDescription ?: @"unknown error"];
+        return false;
+    }
+    return true;
+}
+
+static bool TerminusIsA13Machine(NSString *machine)
+{
+    return [machine isEqualToString:@"iPhone12,1"] ||
+           [machine isEqualToString:@"iPhone12,3"] ||
+           [machine isEqualToString:@"iPhone12,8"];
+}
+
+// The list of exact machine/build pairs for which Cyanide's own kernel
+// offsets were ported to the iOS 27 layout. A Terminus profile existing is
+// necessary but not sufficient: every consumer of Cyanide's offsets (RemoteCall,
+// Process Viewer, tweaks) must agree with the primitive's build.
+//
+// Start with A13/24B156 (iPhone 11, 11 Pro, SE 2). Add rows only together
+// with their offsets and a hardware validation record.
+static bool TerminusCyanideOffsetsSupported(NSString *machine, NSString *build)
+{
+    if ([build isEqualToString:@"24B156"] && TerminusIsA13Machine(machine)) {
+        return true;
+    }
+    // iPhone 17 Pro Max, iPhone 15 Pro Max, iPhone 18 Pro, and iPhone SE 2
+    // on 27.0.1 / 24A446.  These are the exact-build profiles carried by the
+    // Terminus remote-call table; the 18,2 row is the iPhone 17 Pro Max
+    // build Cyanide was validated on.
+    if ([build isEqualToString:@"24A446"] &&
+        ([machine isEqualToString:@"iPhone18,2"] ||
+         [machine isEqualToString:@"iPhone16,2"] ||
+         [machine isEqualToString:@"iPhone19,2"] ||
+         [machine isEqualToString:@"iPhone12,8"] ||
+         [machine isEqualToString:@"iPhone17,5"])) {
+        return true;
+    }
+    // iPhone Duo (iPhone19,4) on the day-one 27.1 update and the
+    // factory-preinstalled 27.1 build; both share the 24A94425 target.
+    if (([build isEqualToString:@"24A94425"] ||
+         [build isEqualToString:@"24A94232"]) &&
+        [machine isEqualToString:@"iPhone19,4"]) {
+        return true;
+    }
+    // iPhone 14 Pro Max (A16) profiles.  Terminus validates kernel r/w on
+    // these builds; they do not have a SpringBoard RemoteCall target yet.
+    if (([build isEqualToString:@"24B156"] ||
+         [build isEqualToString:@"24B5089g"]) &&
+        [machine isEqualToString:@"iPhone15,3"]) {
+        return true;
+    }
+    // iPad Air 5 (M1) kernel-self-test candidate. The Terminus target
+    // profile exists, but Cyanide's other iPad offsets (VM map, RemoteCall,
+    // process viewer) are not ported yet; expose it only for the
+    // TerminusSelfTest diagnostic run.
+    if ([build isEqualToString:@"24A446"] &&
+        [machine isEqualToString:@"iPad13,17"] &&
+        [[NSUserDefaults standardUserDefaults] boolForKey:@"TerminusSelfTest"]) {
+        return true;
+    }
+    return false;
+}
+
+bool terminus_backend_target_supported(void)
+{
+    NSString *machine = TerminusSysctl(@"hw.machine");
+    NSString *build = TerminusSysctl(@"kern.osversion");
+    if (!machine.length || !build.length) return false;
+    if (!TerminusCyanideOffsetsSupported(machine, build)) return false;
+    return KRWTargetProfileFind(machine, build) != NULL;
+}
+
+bool terminus_backend_is_active(void)
+{
+    return atomic_load_explicit(&gTerminusBackendActive, memory_order_relaxed);
+}
+
+bool terminus_backend_is_ready(void)
+{
+    return terminus_backend_is_active() && krw_is_ready();
+}
+
+const char *terminus_backend_profile_name(void)
+{
+    return gTerminusProfileName[0] ? gTerminusProfileName : NULL;
+}
+
+static void TerminusLogger(NSString *line)
+{
+    if (!line.length) return;
+    printf("[TERMINUS] %s\n", line.UTF8String);
+}
+
+// A first init can return KRWStatusSlideStaged after caching the slide; a
+// second init then continues with the cached result. This matches the
+// Terminus demo's crash-safe retry.
+static int TerminusInitOnce(krw_log_block_t logger)
+{
+    return krw_init(logger);
+}
+
+int terminus_backend_start(void)
+{
+    if (!terminus_backend_target_supported()) {
+        printf("[TERMINUS] target has no supported profile/offset combination\n");
+        return -1;
+    }
+    if (terminus_backend_is_ready()) return 0;
+
+    NSString *machine = TerminusSysctl(@"hw.machine");
+    NSString *build = TerminusSysctl(@"kern.osversion");
+    const KRWTargetProfile *profile = KRWTargetProfileFind(machine, build);
+    if (!profile) {
+        printf("[TERMINUS] profile lookup failed for %s/%s\n",
+               machine.UTF8String, build.UTF8String);
+        return -1;
+    }
+    strlcpy(gTerminusProfileName, profile->identifier ?: "unknown",
+            sizeof(gTerminusProfileName));
+    printf("[TERMINUS] starting profile=%s\n", gTerminusProfileName);
+
+    // The 24B156 socket targets use the dedicated socket carrier and expose no
+    // bulk host_statistics64 session. Everything else (iPhone12,1/12,3 and the
+    // H16/H18 targets) reads through the acknowledged bulk session; on
+    // iPhone12,3 the bare H11 read carrier also rejects a live host-stat word.
+    const char *identifier = profile->identifier ?: "";
+    bool socketTarget = strcmp(identifier, "ipad16,1-24B156") == 0 ||
+                        strcmp(identifier, "iphone12,8-24B156") == 0;
+    if (!socketTarget) {
+        NSString *admitError = nil;
+        if (!TerminusBulkSessionAdmit(&admitError)) {
+            printf("[TERMINUS] refusing to start: %s\n",
+                   admitError.UTF8String ?: "stale bulk session");
+            return -1;
+        }
+    }
+
+    int status = TerminusInitOnce(^(NSString *line) {
+        TerminusLogger(line);
+    });
+    if (status == KRWStatusSlideStaged) {
+        printf("[TERMINUS] KASLR slide staged; continuing initialization\n");
+        status = TerminusInitOnce(^(NSString *line) {
+            TerminusLogger(line);
+        });
+    }
+    if (status != KRWStatusOK) {
+        printf("[TERMINUS] krw_init failed: %s\n",
+               krw_last_error().UTF8String ?: "unknown error");
+        return -1;
+    }
+
+    atomic_store_explicit(&gTerminusBackendActive, true, memory_order_relaxed);
+
+    if (!socketTarget) {
+        NSString *beginError = nil;
+        if (!TerminusBulkSessionBegin(&beginError)) {
+            printf("[TERMINUS] %s\n",
+                   beginError.UTF8String ?: "bulk read session begin failed");
+            terminus_backend_shutdown();
+            return -1;
+        }
+        printf("[TERMINUS] bulk read session opened\n");
+    } else {
+        printf("[TERMINUS] socket carrier route; bulk session not used\n");
+    }
+
+    KRWInfo info = krw_info();
+    printf("[TERMINUS] ready base=%#llx slide=%#llx caps=%#llx\n",
+           info.kernelBase, info.kernelSlide, info.capabilities);
+    return 0;
+}
+
+bool terminus_backend_shutdown(void)
+{
+    if (!atomic_load_explicit(&gTerminusBackendActive, memory_order_relaxed)) {
+        return true;
+    }
+    printf("[TERMINUS] shutting down\n");
+    bool ok = true;
+    if (gTerminusBulkSession) {
+        NSString *endError = nil;
+        if (!TerminusBulkSessionEnd(&endError)) {
+            printf("[TERMINUS] %s\n",
+                   endError.UTF8String ?: "bulk read session end failed");
+            ok = false;
+        }
+    }
+    int status = krw_deinit();
+    if (status != KRWStatusOK) ok = false;
+    if (!ok) {
+        printf("[TERMINUS] krw_deinit failed: %s\n",
+               krw_last_error().UTF8String ?: "unknown error");
+    }
+    atomic_store_explicit(&gTerminusBackendActive, false, memory_order_relaxed);
+    gTerminusProfileName[0] = '\0';
+    return ok;
+}
+
+int terminus_backend_read(uint64_t address, void *output, size_t size)
+{
+    if (!terminus_backend_is_ready()) return KRWStatusNotReady;
+    return krw_kreadbuf(address, output, size);
+}
+
+int terminus_backend_write(uint64_t address, const void *input, size_t size)
+{
+    if (!terminus_backend_is_ready()) return KRWStatusNotReady;
+    return krw_kwritebuf(address, input, size);
+}
+
+int terminus_backend_kmax64(uint64_t address, uint64_t value)
+{
+    if (!terminus_backend_is_ready()) return KRWStatusNotReady;
+    return krw_kmax64(address, value);
+}
+
+int terminus_backend_kwrite64_exact(uint64_t address, uint64_t value)
+{
+    if (!terminus_backend_is_ready()) return KRWStatusNotReady;
+    return krw_kwrite64_exact(address, value);
+}
+
+uint64_t terminus_backend_kernel_base(void)
+{
+    if (!terminus_backend_is_active()) return 0;
+    return krw_info().kernelBase;
+}
+
+uint64_t terminus_backend_kernel_slide(void)
+{
+    if (!terminus_backend_is_active()) return 0;
+    return krw_info().kernelSlide;
+}
+
+// XPF-resolved `kernelSymbol.allproc` (the LIST_HEAD, not its first element)
+// from the exact kernelcache for each admitted profile. XPF resolves it
+// independently of the kld symbol sets, which carry names but no addresses.
+static uint64_t TerminusAllprocStatic(const char *identifier)
+{
+    if (!identifier) return 0;
+    if (strcmp(identifier, "iphone12,1-24B156") == 0) {
+        return 0xfffffff00ad58200ULL;
+    }
+    if (strcmp(identifier, "iphone12,3-24B156") == 0) {
+        return 0xfffffff00ad68200ULL;
+    }
+    if (strcmp(identifier, "iphone12,8-24B156") == 0) {
+        // Upstream Terminus demo rc_compat.m 24B156 address.
+        return 0xfffffff00acc0200ULL;
+    }
+    if (strcmp(identifier, "iphone18,2-24A446") == 0 ||
+        strcmp(identifier, "iphone18,2-24A446-kaslr") == 0) {
+        return 0xfffffe000b79c840ULL;
+    }
+    if (strcmp(identifier, "iphone16,2-24A446") == 0) {
+        return 0xfffffff00b31da48ULL;
+    }
+    if (strcmp(identifier, "iphone19,2-24A446") == 0) {
+        return 0xfffffe000b7c8840ULL;
+    }
+    if (strcmp(identifier, "iphone19,4-24A94425") == 0 ||
+        strcmp(identifier, "iphone19,4-24A94232") == 0) {
+        return 0xfffffe000b7cc840ULL;
+    }
+    return 0;
+}
+
+uint64_t terminus_backend_allproc(void)
+{
+    if (!terminus_backend_is_active()) return 0;
+    uint64_t staticAddress = TerminusAllprocStatic(gTerminusProfileName);
+    if (!staticAddress) return 0;
+    uint64_t slide = krw_info().kernelSlide;
+    uint64_t address = staticAddress + slide;
+    return address ? address : 0;
+}
+
+// proc_find's PID-0 path loads this global (disassembly of the exact
+// iPhone12,3/24B156 kernel at 0xfffffff00a70cdf8 -> 0xfffffff007c82d90).
+static uint64_t TerminusKernprocGlobalStatic(const char *identifier)
+{
+    if (identifier && strcmp(identifier, "iphone12,3-24B156") == 0) {
+        return 0xfffffff007c82d90ULL;
+    }
+    return 0;
+}
+
+uint64_t terminus_backend_kernproc_global(void)
+{
+    if (!terminus_backend_is_active()) return 0;
+    uint64_t staticAddress =
+        TerminusKernprocGlobalStatic(gTerminusProfileName);
+    if (!staticAddress) return 0;
+    return staticAddress + krw_info().kernelSlide;
+}

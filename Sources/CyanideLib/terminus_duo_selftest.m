@@ -1,0 +1,221 @@
+#import "terminus_duo_selftest.h"
+#import "duo_milestone.h"
+#import "duo_worker_io.h"
+#import "RemoteCall.h"
+#import <dispatch/dispatch.h>
+
+static dispatch_once_t gTerminusDuoWorkerOnce;
+static RCDuoWorkerIO gTerminusDuoGeneralIO = {.fd = -1};
+static BOOL gTerminusDuoGeneralActive = NO;
+static BOOL gTerminusDuoGeneralAttached = NO;
+
+static void TerminusDuoStartWorker(void) {
+    dispatch_once(&gTerminusDuoWorkerOnce, ^{
+        RCDuoWorkerIOPrepareLocalToken();
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            RCDuoWorkerIOServer();
+        });
+    });
+}
+
+BOOL TerminusDuoRemoteCallSupported(void) {
+    return krw_duo_remotecall_milestone_is_supported() ? YES : NO;
+}
+
+BOOL TerminusDuoGeneralSessionActive(void) {
+    return gTerminusDuoGeneralActive && krw_duo_general_session_active();
+}
+
+BOOL TerminusDuoGeneralSessionStart(NSString **errorOut) {
+    if (!krw_duo_remotecall_milestone_is_supported()) {
+        if (errorOut) *errorOut = @"Duo RemoteCall target unsupported";
+        return NO;
+    }
+    if (TerminusDuoCleanupRequiresReboot()) {
+        if (errorOut) *errorOut = @"A previous Duo session retained SpringBoard's "
+            @"exception handler; reboot the iPhone before retrying";
+        return NO;
+    }
+    if (gTerminusDuoGeneralActive && krw_duo_general_session_active())
+        return YES;
+
+    krw_kread_bulk_session_end();
+    TerminusDuoStartWorker();
+
+    NSError *error = nil;
+    gTerminusDuoGeneralIO.fd = -1;
+    BOOL connected = RCDuoWorkerIOConnect(&gTerminusDuoGeneralIO, NULL, &error);
+    BOOL attached = connected &&
+        krw_duo_attach_worker_io(&gTerminusDuoGeneralIO, &error);
+    if (!attached) {
+        if (gTerminusDuoGeneralIO.fd >= 0 &&
+            !krw_duo_worker_io_quarantined()) {
+            RCDuoWorkerIOClose(&gTerminusDuoGeneralIO);
+        }
+        if (errorOut) *errorOut = error.localizedDescription ?:
+            @"Duo worker attach failed";
+        return NO;
+    }
+
+    BOOL started = krw_duo_general_session_start(
+        ^(NSString *line) { (void)line; }, &error);
+    if (!started) {
+        krw_duo_detach_worker_io();
+        if (gTerminusDuoGeneralIO.fd >= 0 &&
+            !krw_duo_worker_io_quarantined()) {
+            RCDuoWorkerIOQuiesce(&gTerminusDuoGeneralIO, NULL);
+            RCDuoWorkerIOClose(&gTerminusDuoGeneralIO);
+        }
+        gTerminusDuoGeneralAttached = NO;
+        if (errorOut) *errorOut = error.localizedDescription ?:
+            @"Duo general session start failed";
+        return NO;
+    }
+
+    pid_t pid = krw_duo_general_session_pid();
+    remote_call_set_duo_session(pid);
+    gTerminusDuoGeneralAttached = YES;
+    gTerminusDuoGeneralActive = YES;
+    return YES;
+}
+
+void TerminusDuoGeneralSessionStop(void) {
+    if (!gTerminusDuoGeneralActive && !gTerminusDuoGeneralAttached) return;
+    remote_call_clear_duo_session();
+    krw_duo_general_session_stop();
+    if (gTerminusDuoGeneralAttached) krw_duo_detach_worker_io();
+    if (gTerminusDuoGeneralIO.fd >= 0 &&
+        !krw_duo_worker_io_quarantined()) {
+        RCDuoWorkerIOQuiesce(&gTerminusDuoGeneralIO, NULL);
+        RCDuoWorkerIOClose(&gTerminusDuoGeneralIO);
+    }
+    gTerminusDuoGeneralIO.fd = -1;
+    gTerminusDuoGeneralAttached = NO;
+    gTerminusDuoGeneralActive = NO;
+}
+
+static BOOL TerminusDuoRunRemoteCall(BOOL fiveIcon, BOOL memoryProbe,
+                                     pid_t *remotePidOut,
+                                     NSString **errorOut) {
+    if (!krw_duo_remotecall_milestone_is_supported()) {
+        if (errorOut) *errorOut = @"Duo RemoteCall target unsupported";
+        return NO;
+    }
+
+    // Cyanide's kernel self-test leaves its Terminus bulk-read session open.
+    // The Duo worker owns that session during a remote call, so close the
+    // outer session first or its read-session begin is rejected with -4.
+    krw_kread_bulk_session_end();
+
+    TerminusDuoStartWorker();
+
+    RCDuoWorkerIO io = {.fd = -1};
+    NSError *error = nil;
+    BOOL connected = RCDuoWorkerIOConnect(&io, NULL, &error);
+    BOOL attached = connected && krw_duo_attach_worker_io(&io, &error);
+    pid_t remotePid = 0;
+    BOOL passed = NO;
+    if (attached) {
+        if (memoryProbe) {
+            passed = krw_duo_memory_probe(
+                ^(NSString *line) { (void)line; }, &error);
+        } else if (fiveIcon) {
+            passed = krw_duo_five_icon_demo(
+                ^(NSString *line) { (void)line; }, &error);
+        } else {
+            passed = krw_duo_remotecall_getpid(
+                &remotePid, ^(NSString *line) { (void)line; }, &error);
+        }
+    }
+
+    if (attached) krw_duo_detach_worker_io();
+    if (io.fd >= 0 && !krw_duo_worker_io_quarantined()) {
+        RCDuoWorkerIOQuiesce(&io, NULL);
+        RCDuoWorkerIOClose(&io);
+    }
+
+    if (passed) {
+        if (remotePidOut) *remotePidOut = remotePid;
+        return YES;
+    }
+    if (errorOut) *errorOut = error.localizedDescription ?:
+        (memoryProbe ? @"Duo memory probe failed" :
+         (fiveIcon ? @"Duo five-icon demo failed" : @"Duo RemoteCall failed"));
+    return NO;
+}
+
+BOOL TerminusDuoRemoteCallSelfTest(pid_t *remotePidOut, NSString **errorOut) {
+    return TerminusDuoRunRemoteCall(NO, NO, remotePidOut, errorOut);
+}
+
+BOOL TerminusDuoFiveIconDemo(NSString **errorOut) {
+    return TerminusDuoRunRemoteCall(YES, NO, NULL, errorOut);
+}
+
+BOOL TerminusDuoMemoryProbe(NSString **errorOut) {
+    return TerminusDuoRunRemoteCall(NO, YES, NULL, errorOut);
+}
+
+BOOL TerminusDuoGeneralSelfTest(NSString **errorOut) {
+    NSString *errorMessage = nil;
+    if (!TerminusDuoGeneralSessionStart(&errorMessage)) {
+        if (errorOut) *errorOut = errorMessage ?: @"Duo general session start failed";
+        return NO;
+    }
+
+    BOOL passed = NO;
+    pid_t sessionPid = krw_duo_general_session_pid();
+    uint64_t remotePid = do_remote_call_stable(5, "getpid",
+                                               0, 0, 0, 0, 0, 0, 0, 0);
+    if (remotePid != (uint64_t)sessionPid || !remotePid) {
+        errorMessage = [NSString stringWithFormat:
+            @"general getpid mismatch got=%llu expected=%d",
+            (unsigned long long)remotePid, (int)sessionPid];
+        goto finish;
+    }
+
+    uint64_t targetBuffer = do_remote_call_stable(5, "malloc",
+                                                  0x40, 0, 0, 0, 0, 0, 0, 0);
+    if (!targetBuffer) {
+        errorMessage = @"general target malloc returned NULL";
+        goto finish;
+    }
+
+    uint8_t pattern[0x40];
+    uint8_t readback[0x40];
+    memset(pattern, 0x5a, sizeof(pattern));
+    memset(readback, 0, sizeof(readback));
+    if (!remote_write(targetBuffer, pattern, sizeof(pattern))) {
+        errorMessage = @"general remote_write failed";
+        goto finish;
+    }
+    if (!remote_read(targetBuffer, readback, sizeof(readback))) {
+        errorMessage = @"general remote_read failed";
+        goto finish;
+    }
+    if (memcmp(pattern, readback, sizeof(pattern)) != 0) {
+        errorMessage = @"general remote_read/remote_write mismatch";
+        goto finish;
+    }
+
+    do_remote_call_stable(5, "free", targetBuffer, 0, 0, 0, 0, 0, 0, 0);
+    if (remote_call_current_pid() != (int)sessionPid) {
+        errorMessage = @"general remote_call_current_pid mismatch";
+        goto finish;
+    }
+    if (!remote_call_current_process_generation()) {
+        errorMessage = @"general process generation was zero";
+        goto finish;
+    }
+    if (!remote_call_has_local_state() || !remote_call_current_success()) {
+        errorMessage = @"general session state queries did not report active";
+        goto finish;
+    }
+    passed = YES;
+
+finish:
+    TerminusDuoGeneralSessionStop();
+    if (passed) return YES;
+    if (errorOut) *errorOut = errorMessage ?: @"Duo general self-test failed";
+    return NO;
+}

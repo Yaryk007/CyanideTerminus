@@ -1,0 +1,68 @@
+//
+//  terminus_backend.h
+//  Cyanide
+//
+//  Optional iOS 27 ANE kernel R/W backend (Revealer-team/Terminus).
+//  This is an alternate exploit path to the DarkSword/ICMPv6 chain used on
+//  iOS 17-26. It is selected only for exact machine/build pairs Terminus has
+//  a validated profile for AND whose Cyanide offsets have been ported.
+//
+
+#ifndef CYANIDE_TERMINUS_BACKEND_H
+#define CYANIDE_TERMINUS_BACKEND_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+// True when the running machine/build is an iOS 27 target we have both a
+// Terminus profile and Cyanide offsets for. Cheap: two sysctls plus a table
+// lookup. Used by the version/device gates before the exploit starts.
+bool terminus_backend_target_supported(void);
+
+// True once krw_init succeeded in this process. Cheap; no kernel round-trip.
+bool terminus_backend_is_active(void);
+
+// Authoritative liveness check (one kernel read).
+bool terminus_backend_is_ready(void);
+
+// Resolve KASLR and bring up the primitive. Returns 0 on success. The first
+// call may cache the KASLR slide and return non-zero, in which case a second
+// call finishes initialization (mirrors Terminus's SlideStaged contract).
+int terminus_backend_start(void);
+
+// Tear the primitive down and restore the carrier's kernel state. Returns
+// true when Terminus reported a clean teardown.
+bool terminus_backend_shutdown(void);
+
+// Kernel reads/writes. Return 0 on success, non-zero on failure. These take
+// Terminus's process-wide lock internally.
+int terminus_backend_read(uint64_t address, void *output, size_t size);
+int terminus_backend_write(uint64_t address, const void *input, size_t size);
+
+// Terminus's H12/H18 carriers. The max store requires both 32-bit lanes of the
+// qword to be nonzero; the exact store is the only reliable way to write zero.
+int terminus_backend_kmax64(uint64_t address, uint64_t value);
+int terminus_backend_kwrite64_exact(uint64_t address, uint64_t value);
+
+// Exact-build profile name (e.g. "iphone12,3-24B156"), or NULL.
+const char *terminus_backend_profile_name(void);
+
+// Kernel image base and slide as reported by Terminus. `kernelBase` points at
+// the com.apple.kernel image header (0x8000 above the container's outer
+// MH_FILESET header). On iOS 27 the outer header was not readable at runtime,
+// so kexploit_opa334.m uses this address directly after probing it.
+uint64_t terminus_backend_kernel_base(void);
+uint64_t terminus_backend_kernel_slide(void);
+
+// Runtime address of the kernel's allproc list head for the current Terminus
+// profile, or 0 when the profile has no recorded address. Used as the
+// Terminus-mode replacement anchor for Cyanide's own-proc lookup.
+uint64_t terminus_backend_allproc(void);
+
+// Runtime address of the kernel's `kernproc` global (the allproc sentinel),
+// or 0 for profiles without a recorded address. proc_find_by_name uses it to
+// walk backward from launchd; SpringBoard is normally one hop away.
+uint64_t terminus_backend_kernproc_global(void);
+
+#endif /* CYANIDE_TERMINUS_BACKEND_H */

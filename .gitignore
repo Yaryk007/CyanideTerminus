@@ -94,3 +94,10 @@ logs/
 
 ## Session build & extracted-firmware output (never commit)
 /.work/
+
+## xtool build output
+.build/
+xtool/
+dist/
+DerivedData/
+*.xcodeproj

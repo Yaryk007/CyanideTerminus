@@ -1,0 +1,60 @@
+name: CyanideTerminus
+options:
+  bundleIdPrefix: com.revealer
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+
+settings:
+  base:
+    ARCHS: arm64e
+    VALID_ARCHS: arm64e
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    CODE_SIGNING_ALLOWED: "NO"
+    CODE_SIGN_IDENTITY: ""
+    ENABLE_BITCODE: "NO"
+    CLANG_ENABLE_MODULES: "YES"
+
+targets:
+  CyanideTerminus:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources/CyanideLib
+        excludes:
+          - "include/**"
+          - "internal_include/**"
+          - "Resources/**"
+        compilerFlags:
+          - "-Wno-unused-function"
+          - "-Wno-unused-variable"
+          - "-Wno-shorten-64-to-32"
+          - "-Wno-implicit-function-declaration"
+          - "-Wno-incompatible-pointer-types"
+          - "-Wno-int-conversion"
+          - "-Wno-deprecated-declarations"
+          - "-Wno-objc-method-access"
+          - "-Wno-format"
+    resources:
+      - path: Sources/CyanideLib/Resources
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.revealer.terminus
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: "1"
+        INFOPLIST_GENERATION_MODE: GenerateNone
+        INFOPLIST_FILE: Info.plist
+        HEADER_SEARCH_PATHS:
+          - "$(SRCROOT)/Sources/CyanideLib/include"
+          - "$(SRCROOT)/Sources/CyanideLib/internal_include"
+        OTHER_LDFLAGS:
+          - "-lcompression"
+          - "-lz"
+        ARCHS: arm64e
+        VALID_ARCHS: arm64e
+    dependencies: []
+    preBuildScripts: []
+    scheme:
+      testTargets: []
+      commandLineArguments: {}
